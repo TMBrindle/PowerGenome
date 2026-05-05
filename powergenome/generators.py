@@ -228,7 +228,7 @@ def startup_fuel(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
         for tech in atb_tech:
             df.loc[df["technology"] == tech, "Start_Fuel_MMBTU_per_MW"] = fuel_use
             df.loc[
-                df["technology"].str.contains(tech, case=False, regex=False),
+                df["technology"].str.contains(tech, case=False, regex=False, na=False),
                 "Start_Fuel_MMBTU_per_MW",
             ] = fuel_use
 
