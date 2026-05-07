@@ -797,6 +797,7 @@ def supplement_generator_860_data(
         "generator_operating_date",
         "original_planned_operating_date",
         "original_planned_generator_operating_date",
+        "associated_combined_heat_power",
     ]
     entity_cols = [c for c in entity_cols if c in gens_entity]
 
@@ -3383,6 +3384,48 @@ class GeneratorClusters:
         )
         self.gens_860_model.drop_duplicates(inplace=True)
 
+        # Merge plant-level sector classification from EIA-860.
+        # sector_name_eia distinguishes Electric Utility, Industrial CHP,
+        # Commercial CHP, IPP CHP, etc., which have very different characteristics.
+        plants_sector = pd.read_sql_table(
+            "plants_eia860",
+            con=self.pudl_engine,
+            columns=["plant_id_eia", "report_date", "sector_name_eia"],
+        )
+        # Use the most recent report year available for each plant.
+        plants_sector = (
+            plants_sector.sort_values("report_date")
+            .groupby("plant_id_eia", as_index=False)
+            .last()[["plant_id_eia", "sector_name_eia"]]
+        )
+        self.gens_860_model = self.gens_860_model.merge(
+            plants_sector, on="plant_id_eia", how="left"
+        )
+
+        # Pre-compute Commercial/Industrial CHP capacity as a fraction of total
+        # zone capacity, broken down by (region, technology). Used below to
+        # add extra clusters to technologies where CHP makes up a significant
+        # share of a zone's total capacity.
+        self._chp_fraction_by_region_tech = {}
+        if "sector_name_eia" in self.gens_860_model.columns:
+            _sector = self.gens_860_model["sector_name_eia"].str.strip().str.lower()
+            _is_comm_ind_chp = _sector.str.contains(
+                "commercial|industrial", na=False
+            ) & _sector.str.contains("chp|cogen", na=False)
+            _cap_col = self.settings.get("capacity_col", "capacity_mw")
+            _total_cap = self.gens_860_model.groupby("model_region")[_cap_col].sum()
+            _chp_by_rt = (
+                self.gens_860_model[_is_comm_ind_chp]
+                .groupby(["model_region", "technology_description"])[_cap_col]
+                .sum()
+            )
+            for (region, tech), chp_cap in _chp_by_rt.items():
+                zone_total = _total_cap.get(region, 0)
+                if zone_total > 0:
+                    self._chp_fraction_by_region_tech[(region, tech)] = (
+                        chp_cap / zone_total
+                    )
+
         self.annual_gen_hr_923 = (
             self.gen_923.pipe(modify_cc_prime_mover_code, self.gens_860_model)
             .pipe(group_gen_by_year_fuel_primemover)
@@ -3658,6 +3701,25 @@ class GeneratorClusters:
                     region
                 ].items():
                     num_clusters[region][tech] = cluster_size
+
+        # Add one extra cluster to any (region, technology) where Commercial/
+        # Industrial CHP capacity exceeds chp_cluster_threshold of total zone
+        # capacity. Applied after alt_num_clusters so manual overrides take
+        # precedence and the CHP adjustment stacks on top of them.
+        _chp_threshold = self.settings.get("chp_cluster_threshold")
+        if _chp_threshold and getattr(self, "_chp_fraction_by_region_tech", {}):
+            for (region, tech), fraction in self._chp_fraction_by_region_tech.items():
+                if (
+                    fraction >= _chp_threshold
+                    and region in num_clusters
+                    and tech in num_clusters.get(region, {})
+                    and num_clusters[region][tech]  # skip if 0 or None
+                ):
+                    num_clusters[region][tech] += 1
+                    logger.info(
+                        f"CHP cluster scaling: {region} {tech} +1 cluster "
+                        f"({fraction:.1%} of zone capacity is Comm/Ind CHP)"
+                    )
 
         self.retired = self.units_model.loc[
             ~(self.units_model.retirement_year > self.settings["model_year"]), :
