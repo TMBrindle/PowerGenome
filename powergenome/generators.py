@@ -555,16 +555,20 @@ def label_retirement_year(
             # gen ids are strings, not integers
             gen_id = str(gen_id)
 
-            df.loc[
-                (df["plant_id_eia"] == plant_id) & (df["generator_id"] == gen_id),
-                "retirement_year",
-            ] = ret_year
+            # Sometimes plant_id_eia is a column and sometimes an index level,
+            # so we adapt as needed.
+            if "plant_id_eia" in df.columns:
+                ret_rows = (df["plant_id_eia"] == plant_id) & (
+                    df["generator_id"] == gen_id
+                )
+            else:
+                ret_rows = (df.index.get_level_values("plant_id_eia") == plant_id) & (
+                    df["generator_id"] == gen_id
+                )
 
+            df.loc[ret_rows, "retirement_year"] = ret_year
             i += 1
-            ret_cap += df.loc[
-                (df["plant_id_eia"] == plant_id) & (df["generator_id"] == gen_id),
-                capacity_col,
-            ].sum()
+            ret_cap += df.loc[ret_rows, capacity_col].sum()
 
         end_ret_cap = df.loc[df["retirement_year"] <= model_year, capacity_col].sum()
         logger.debug(f"Ending retirement capacity is {end_ret_cap} MW")
@@ -752,10 +756,11 @@ def supplement_generator_860_data(
        'operating_date', 'boiler_id', 'unit_id_eia', 'unit_id_pudl', 'unit_id_pg,
        'retirement_year']
     """
+    cap_col = settings["capacity_col"]
 
     initial_capacity = (
         gens_860.loc[gens_860["plant_id_eia"].isin(model_region_map["plant_id_eia"])]
-        .groupby("technology_description")[settings["capacity_col"]]
+        .groupby("technology_description")[cap_col]
         .sum()
     )
 
@@ -771,7 +776,7 @@ def supplement_generator_860_data(
             # "plant_name",
             "generator_id",
             # "balancing_authority_code",
-            settings["capacity_col"],
+            cap_col,
             "capacity_mw",
             "energy_source_code_1",
             "energy_source_code_2",
@@ -836,26 +841,23 @@ def supplement_generator_860_data(
         + gens_860_model["generator_id"].astype(str)
     )
 
-    # Where summer/winter capacity values are missing set equal to nameplate capacity,
-    # but only if all generators within a unit are missing the capacity value
-    check_units = gens_860_model.loc[
-        gens_860_model[settings["capacity_col"]].isna()
-    ].groupby(["plant_id_eia", "unit_id_pg"])
-    for (plant_id, unit_id), _df in check_units:
-        if _df[settings["capacity_col"]].isna().all():
-            gens_860_model.loc[
-                (gens_860_model["plant_id_eia"] == plant_id)
-                & (gens_860_model["unit_id_pg"] == unit_id),
-                settings["capacity_col"],
-            ] = gens_860_model.loc[
-                (gens_860_model["plant_id_eia"] == plant_id)
-                & (gens_860_model["unit_id_pg"] == unit_id),
-                "capacity_mw",
-            ]
+    # Where summer/winter capacity values are missing, set equal to nameplate
+    # capacity, but only if all generators within a plant are missing the
+    # capacity value (EIA sometimes assigns aggregated values to some units and
+    # leaves others blank).
+    if cap_col != "capacity_mw":
+        plant_all_missing = (
+            gens_860_model.groupby("plant_id_eia")[cap_col].transform("count").eq(0)
+        )
+        gens_860_model.loc[plant_all_missing, cap_col] = gens_860_model.loc[
+            plant_all_missing, "capacity_mw"
+        ]
+        # Fill other missing values with 0. (Could eventually reallocate the
+        # capacity of the reported units within the plant to the unreported
+        # ones.)
+        gens_860_model[cap_col] = gens_860_model[cap_col].fillna(0)
 
-    merged_capacity = gens_860_model.groupby("technology_description")[
-        settings["capacity_col"]
-    ].sum()
+    merged_capacity = gens_860_model.groupby("technology_description")[cap_col].sum()
     if not np.allclose(initial_capacity.sum(), merged_capacity.sum()):
         for i_idx, i_row in initial_capacity.iteritems():
             if abs(i_row - merged_capacity[i_idx]) / i_row > 0.05:
@@ -954,6 +956,35 @@ def remove_retired_860m(df, retired_860m):
         assert len(df) == len(retired) + len(not_retired_df)
 
     return not_retired_df.reset_index(drop=True)
+
+
+def remove_out_of_service_860m(df: pd.DataFrame, out_of_service_860m) -> pd.DataFrame:
+    """Remove generators that 860m shows as being permanently out of service (OS)
+
+    Parameters
+    ----------
+    df : dataframe
+        All of the EIA 860 generators
+    out_of_service_860m : dataframe
+        Records operational status OS from the 860m Operating sheet
+
+    Returns
+    -------
+    dataframe
+        Same as input, but without generators that are out of service
+    """
+    df = create_plant_gen_id(df)
+    out_of_service_860m = create_plant_gen_id(out_of_service_860m)
+    out_of_service = df.loc[
+        df["plant_gen_id"].isin(out_of_service_860m["plant_gen_id"]), :
+    ]
+    in_service_df = df.loc[
+        ~df["plant_gen_id"].isin(out_of_service_860m["plant_gen_id"]), :
+    ]
+    in_service_df = in_service_df.drop(columns="plant_gen_id")
+    if not out_of_service.empty:
+        assert len(df) == len(out_of_service) + len(in_service_df)
+    return in_service_df.reset_index(drop=True)
 
 
 def update_planned_retirement_date_860m(
@@ -1899,22 +1930,24 @@ def load_860m(settings: dict) -> Dict[str, pd.DataFrame]:
             # Use cached worksheet, but not if this module or the downloaded xlsx file
             # has changed more recently, in case clean_860m_sheet behavior or the xlsx
             # file has been updated.
-            data_dict[name] = pd.read_pickle(pkl_path)
+            df = pd.read_pickle(pkl_path)
         else:
             # Retrieve, process and cache workbook and worksheets
+            if pkl_path.exists():
+                logger.info(f"Regenerating {pkl_path.name}.")
             if eia_860m_excelfile is None:
                 eia_860m_excelfile = download_860m(fn)
-            data_dict[name] = clean_860m_sheet(eia_860m_excelfile, sheet)
-            data_dict[name].to_pickle(pkl_path)
+            df = clean_860m_sheet(eia_860m_excelfile, sheet)
+            df.to_pickle(pkl_path)
         if sheet == "Planned":
-            data_dict[name] = filter_op_status_codes(
-                data_dict[name], settings.get("proposed_status_included")
-            )
+            df = filter_op_status_codes(df, settings.get("proposed_status_included"))
         elif sheet == "Operating":
-            # drop long-term out-of-service generators (same as load_generator_860_data())
-            data_dict[name] = data_dict[name].query(
-                "~operational_status.str.contains('(OS)', regex=False)"
-            )
+            # drop long-term out-of-service generators like load_generator_860_data()
+            # but also keep a copy so we can drop them from the 860 table too
+            out_of_service = df["operational_status"].str.contains("(OS)", regex=False)
+            data_dict["out_of_service"] = df.loc[out_of_service, :].copy()
+            df = df.loc[~out_of_service, :].copy()
+        data_dict[name] = df
 
     return data_dict
 
@@ -3136,6 +3169,10 @@ class GeneratorClusters:
             self.eia_860m = load_860m(self.settings)
             self.operating_860m = self.eia_860m["operating"]
             self.operating_860m = self.remove_860_duplicates(self.operating_860m)
+            self.out_of_service_860m = self.eia_860m["out_of_service"]
+            self.out_of_service_860m = self.remove_860_duplicates(
+                self.out_of_service_860m
+            )
             self.planned_860m = self.eia_860m["planned"]
             self.planned_860m = self.remove_860_duplicates(self.planned_860m)
             self.canceled_860m = self.eia_860m["canceled"]
@@ -3343,6 +3380,7 @@ class GeneratorClusters:
             )
             .pipe(remove_canceled_860m, self.canceled_860m)
             .pipe(remove_retired_860m, self.retired_860m)
+            .pipe(remove_out_of_service_860m, self.out_of_service_860m)
             .pipe(update_planned_retirement_date_860m, self.operating_860m.copy())
             .pipe(update_operating_date_860m, self.operating_860m.copy())
             .pipe(
@@ -3508,6 +3546,18 @@ class GeneratorClusters:
         #     self.units_model["heat_rate_mmbtu_mwh"].isnull().any() is False
         # ), "There are still some null heat rate values"
         # from IPython import embed
+
+        # TODO: plant_id_eia, prime_mover_code and energy_source_code_1 are
+        # standard columns in self.gens_860 but only index levels in dataframes
+        # from import_proposed_generators() and import_new_generators(). This
+        # can interfere with helper functions (e.g., requiring workaround code
+        # in label_retirement_year). So it would be good to change
+        # import_proposed_generators() and import_new_generators() to reset the
+        # index before exit and return these as normal columns, then also drop
+        # .reset_index() calls on self.proposed_gens, self.new_860m_gens and
+        # self.units_model refs below. However, this currently creates empty
+        # cluster errors in the region_tech_grouped loop later, so it's deferred
+        # for now.
 
         # embed()
         logger.debug(
